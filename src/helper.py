@@ -1,19 +1,15 @@
-# -------------------------------------------------------------
-# HELPER.PY — the toolbox
-# -------------------------------------------------------------
-# This file only DEFINES tools. It never decides when to use them,
-# never combines them, never knows about "modes" or the chat flow —
-# that decision-making lives entirely in app.py. Think of this file
-# as a drawer of separate, ready-to-use tools; app.py is the hand
-# that picks which one to use and when.
-#
-# Two groups of tools live here:
-#   1. PDF loading / chunking / embeddings — existed before PageIndex,
-#      support the original Pinecone-only engine.
-#   2. PageIndex configuration + dual-engine fetchers — everything
-#      added later, when the second retrieval engine was introduced.
-#      This is where the new part of the project actually begins.
-# -------------------------------------------------------------
+"""Small, reusable helpers for the two document-search engines.
+
+Read this file in two parts:
+
+* Pinecone helpers: turn text into vectors and return similar PDF chunks.
+* PageIndex helpers: ask PageIndex to search an already uploaded document,
+  wait for its retrieval job, and return the matching text.
+
+This file only retrieves context. It does not write the chatbot's final
+answer. app.py passes the returned context and the user's question to the
+Groq LLM, which writes the final response.
+"""
 
 import asyncio
 import json
@@ -28,39 +24,33 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pageindex import PageIndexClient
 
 logger = logging.getLogger(__name__)
-# ↑ reuses the same logging setup app.py configured — that's why messages
-#   from this file show up in the same terminal, in the same format
 
 
-
-# -------------------------------------------------------------
-# PDF LOADING + CHUNKING (original — predates PageIndex entirely)
-# -------------------------------------------------------------
-# Used once, offline, to prepare the medical PDF before it was uploaded
-# to Pinecone. Not called during a live chat request.
+# ---------------------------------------------------------------------------
+# Pinecone setup helpers
+# ---------------------------------------------------------------------------
+# These are used when the original vector-search engine is prepared.
 
 def load_pdf_file(data_folder: str):
-    loader = DirectoryLoader(data_folder, glob="*.pdf", loader_cls=PyPDFLoader)
-    return loader.load()
+    """Load every PDF in ``data_folder``."""
+    return DirectoryLoader(data_folder, glob="*.pdf", loader_cls=PyPDFLoader).load()
 
 
 def text_split(extracted_data):
+    """Break loaded PDF pages into overlapping pieces for vector search."""
     splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=20)
     return splitter.split_documents(extracted_data)
 
 
-
-# -------------------------------------------------------------
-# HUGGINGFACE EMBEDDINGS (original — powers the Pinecone engine only)
-# -------------------------------------------------------------
-# Turns text into vectors so Pinecone can do similarity search. PageIndex
-# never touches this class — PageIndex does its own embedding internally,
-# on its own servers.
-
 class HFCustomEmbedder:
+    """Use Hugging Face to convert text into vectors for Pinecone."""
+
     def __init__(self):
         self.model = "sentence-transformers/all-MiniLM-L6-v2"
-        self.client = InferenceClient(provider="hf-inference", api_key=os.getenv("HF_TOKEN"))
+        self.client = InferenceClient(
+            provider="hf-inference",
+            api_key=os.getenv("HF_TOKEN"),
+        )
 
     def embed_query(self, text):
         data = self.client.feature_extraction(text, model=self.model)
@@ -68,189 +58,136 @@ class HFCustomEmbedder:
             data = data.tolist()
         if isinstance(data, dict) and "error" in data:
             raise RuntimeError(f"HuggingFace embedding failed: {data['error']}")
-        # HF's API can return either a flat list or a nested one-item list —
-        # this handles both shapes so callers always get a flat list back.
         if isinstance(data, list) and data and isinstance(data[0], list):
-            return data[0]
+            return data[0]  # The API sometimes wraps one vector in a list.
         if isinstance(data, list) and data and isinstance(data[0], (int, float)):
             return data
         raise RuntimeError(f"Unexpected HuggingFace embedding response: {data}")
 
     def embed_documents(self, texts):
-        return [self.embed_query(t) for t in texts]
+        return [self.embed_query(text) for text in texts]
 
 
 def get_embeddings():
+    """Create the embedder that Pinecone needs."""
     return HFCustomEmbedder()
 
 
+async def fetch_pinecone_context(query: str, retriever) -> str:
+    """Return the Pinecone chunks that are most similar to ``query``."""
+    # ``retriever.invoke`` blocks, so run it in a worker thread.
+    documents = await asyncio.to_thread(retriever.invoke, query)
+    return "\n\n".join(document.page_content for document in documents)
 
-# ===============================================================
-# PAGEINDEX CONFIGURATION
-# ===============================================================
-# Everything from this point down is the new part of the project —
-# this is where the second retrieval engine begins. app.py's
-# rag_pipeline() calls into the functions defined below whenever
-# mode is "precise" or "hybrid".
-#
-# PROJECT_ROOT is computed from this file's own location on disk
-# (not from whichever folder you happened to launch python from),
-# so DOC_ID_PATH resolves correctly no matter where app.py is run from.
+
+# ---------------------------------------------------------------------------
+# PageIndex configuration
+# ---------------------------------------------------------------------------
+# ``__file__`` is this file (src/helper.py). Its parent is src/, and the
+# parent of src/ is the project root: the folder containing app.py and Data2/.
+# This makes the path work even when Python is started from another folder.
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
-# The actual committed directory is Data2 (capital D) — confirmed against
-# the real filesystem. This exact capitalization matters: Windows ignores
-# case, but Linux/Render (where this gets deployed) does not.
 DOC_ID_PATH = PROJECT_ROOT / "Data2" / "medical_doc_id.json"
 
-# All three of these are read from .env, with safe defaults if unset —
-# see the PAGEINDEX_* keys in your .env file.
-RETRIEVAL_POLL_INTERVAL = int(os.getenv("PAGEINDEX_POLL_INTERVAL", "2"))   # seconds between status checks
-RETRIEVAL_MAX_WAIT      = int(os.getenv("PAGEINDEX_MAX_WAIT", "90"))       # give up after this long
-PAGEINDEX_THINKING      = os.getenv("PAGEINDEX_THINKING", "true").lower() == "true"
-# ↑ "thinking" mode makes PageIndex reason more carefully before answering —
-#   slower, but far more likely to find the right content (see project history:
-#   thinking=False was tried first and returned empty results)
+# Values come from environment variables loaded from .env by app.py.
+RETRIEVAL_POLL_INTERVAL = int(os.getenv("PAGEINDEX_POLL_INTERVAL", "2"))
+RETRIEVAL_MAX_WAIT = int(os.getenv("PAGEINDEX_MAX_WAIT", "90"))
+PAGEINDEX_THINKING = os.getenv("PAGEINDEX_THINKING", "true").lower() == "true"
 
 
 def _load_doc_id() -> str:
-    """
-    Reads the one piece of information PageIndex needs to know which
-    document to search: the doc_id saved by research/Page_indexing.ipynb
-    after the PDF was uploaded and processed, one time, months ago.
-    This file is never re-uploaded — only this small pointer is read.
-    """
+    """Read the ID of the document that was uploaded to PageIndex once."""
     if not DOC_ID_PATH.exists():
-        raise FileNotFoundError(f"doc_id file not found at {DOC_ID_PATH}. Run the PageIndex ingestion notebook first.")
-    with open(DOC_ID_PATH, "r", encoding="utf-8") as file:
-        data = json.load(file)
-    return data["doc_id"]
+        raise FileNotFoundError(
+            f"doc_id file not found at {DOC_ID_PATH}. "
+            "Run the PageIndex ingestion notebook first."
+        )
+
+    with DOC_ID_PATH.open(encoding="utf-8") as file:
+        return json.load(file)["doc_id"]
 
 
 def _extract_relevant_contents(value) -> list:
-    """
-    PageIndex's retrieved_nodes can nest the actual text at different
-    depths depending on the query — sometimes shallow, sometimes buried
-    inside child nodes. Rather than assuming one fixed shape, this walks
-    the whole structure recursively and pulls out every "relevant_content"
-    value it finds, at any depth.
-    """
+    """Find every ``relevant_content`` string in PageIndex's nested result."""
     if isinstance(value, dict):
-        chunks = []
-        content = value.get("relevant_content")
-        if content:
-            chunks.append(content)
+        contents = [value["relevant_content"]] if value.get("relevant_content") else []
         for child in value.values():
-            if isinstance(child, (list, dict)):
-                chunks.extend(_extract_relevant_contents(child))
-        return chunks
+            if isinstance(child, (dict, list)):
+                contents.extend(_extract_relevant_contents(child))
+        return contents
+
     if isinstance(value, list):
-        chunks = []
+        contents = []
         for item in value:
-            chunks.extend(_extract_relevant_contents(item))
-        return chunks
+            contents.extend(_extract_relevant_contents(item))
+        return contents
+
     return []
 
 
+async def fetch_pageindex_context(
+    query: str,
+    pi_client: PageIndexClient,
+    doc_id: Optional[str] = None,
+) -> str:
+    """Return PageIndex text relevant to ``query``.
 
-# -------------------------------------------------------------
-# DUAL-ENGINE CONTEXT FETCHERS
-# -------------------------------------------------------------
-# These two functions are what app.py's rag_pipeline() actually calls.
-# Both are async, both get awaited together via asyncio.gather() when
-# mode="hybrid" — that's what lets them run at the same time instead
-# of one after another.
-#
-# Neither function knows about the other, and neither knows what "mode"
-# means — that decision belongs entirely to app.py. These just do one
-# job each: given a question, return matching text.
-# -------------------------------------------------------------
+    PageIndex uses an asynchronous retrieval job. The important calls are:
 
-async def fetch_pinecone_context(query: str, retriever) -> str:
+    1. ``submit_query(...)`` sends only the document ID, question, and
+       thinking option to PageIndex. It returns a ``retrieval_id``.
+    2. ``get_retrieval(retrieval_id)`` asks PageIndex for that job's state.
+    3. When state is ``completed``, ``retrieved_nodes`` contains source text.
+
+    ``completed`` does not mean this function has written a chatbot answer.
+    It only means PageIndex has finished finding context. app.py sends that
+    context to the LLM to generate the final answer.
     """
-    Engine 1 — vector similarity search.
+    document_id = doc_id or _load_doc_id()
+    logger.info("[PageIndex] searching document %s", document_id)
 
-    This is the ORIGINAL retrieval logic — it used to live written
-    directly inside rag_pipeline() in app.py (before PageIndex existed,
-    there was only one engine, so there was no need for a separate
-    function). It was moved here, unchanged, so it could become its own
-    named function and run alongside fetch_pageindex_context() below.
-
-    retriever is built once in app.py at startup and passed in here —
-    this function never builds its own connection.
-    """
-    docs = await asyncio.to_thread(retriever.invoke, query)
-    # asyncio.to_thread(): retriever.invoke() is a normal blocking call —
-    # running it on a background thread stops it from freezing the whole
-    # server while it waits for Pinecone's response.
-    return "\n\n".join(doc.page_content for doc in docs)
-
-
-async def fetch_pageindex_context(query: str, pi_client: PageIndexClient, doc_id: Optional[str] = None) -> str:
-    """
-    Engine 2 — tree-based document reasoning. This entire function is new;
-    there was no equivalent before PageIndex was introduced.
-
-    Unlike Pinecone, PageIndex doesn't answer instantly — it works like a
-    small job queue: submit a question, then repeatedly check "is it done
-    yet?" until it either finishes or times out. The steps below mirror
-    that exactly:
-
-      1. Load the doc_id (which document to search)
-      2. Confirm PageIndex has this document ready for searching
-      3. Submit the question as a retrieval job -> get back a retrieval_id
-      4. Poll get_retrieval() every RETRIEVAL_POLL_INTERVAL seconds until
-         status is "completed" or "failed", or RETRIEVAL_MAX_WAIT is hit
-      5. Pull the actual text out of whatever nodes were found
-
-    pi_client is built once in app.py at startup and passed in here —
-    same pattern as fetch_pinecone_context's retriever parameter, so both
-    engines are used the same consistent way.
-
-    On any failure, timeout, or "not ready yet" — this returns "" instead
-    of raising. That lets rag_pipeline() carry on gracefully (in hybrid
-    mode, Pinecone's half of the answer still comes through even if this
-    one comes back empty).
-    """
-    doc_id = doc_id or _load_doc_id()
-    logger.info(f"[PageIndex] doc_id={doc_id}")
-
-    # Step 1: is this document actually searchable yet?
-    ready = await asyncio.to_thread(pi_client.is_retrieval_ready, doc_id)
-    logger.info(f"[PageIndex] is_retrieval_ready={ready}")
-    if not ready:
+    is_ready = await asyncio.to_thread(pi_client.is_retrieval_ready, document_id)
+    if not is_ready:
+        logger.warning("[PageIndex] document is not ready for retrieval")
         return ""
 
-    # Step 2: submit the question — this returns almost immediately with a
-    # tracking ID; it does NOT wait for the actual reasoning to finish.
-    submission = await asyncio.to_thread(pi_client.submit_query, doc_id, query, thinking=PAGEINDEX_THINKING)
+    # This is the exact line that sends the user's question to PageIndex.
+    submission = await asyncio.to_thread(
+        pi_client.submit_query,
+        document_id,
+        query,
+        thinking=PAGEINDEX_THINKING,
+    )
     retrieval_id = submission["retrieval_id"]
-    logger.info(f"[PageIndex] retrieval_id={retrieval_id} thinking={PAGEINDEX_THINKING}")
+    logger.info("[PageIndex] retrieval job started: %s", retrieval_id)
 
-    # Step 3: poll until PageIndex is done — this loop is why "precise" and
-    # "hybrid" modes can take anywhere from ~20 seconds to RETRIEVAL_MAX_WAIT.
-    waited = 0
-    while waited < RETRIEVAL_MAX_WAIT:
+    waited_seconds = 0
+    while waited_seconds < RETRIEVAL_MAX_WAIT:
+        # This is the exact line that asks whether PageIndex has finished.
         result = await asyncio.to_thread(pi_client.get_retrieval, retrieval_id)
         status = result.get("status")
-        logger.info(f"[PageIndex] poll status={status} waited={waited}s")
+        logger.info(
+            "[PageIndex] retrieval %s status=%s after %ss",
+            retrieval_id,
+            status,
+            waited_seconds,
+        )
 
         if status == "completed":
+            # This is the exact place where returned PageIndex text is read.
             nodes = result.get("retrieved_nodes", [])
-            chunks = _extract_relevant_contents(nodes)
-            logger.info(f"[PageIndex] extracted chunk count={len(chunks)}")
-            return "\n\n".join(chunks)
+            contents = _extract_relevant_contents(nodes)
+            return "\n\n".join(contents)
 
         if status == "failed":
-            logger.warning(f"[PageIndex] retrieval failed, full result={result}")
+            logger.warning("[PageIndex] retrieval failed: %s", result)
             return ""
 
-        # asyncio.sleep() (not time.sleep()) — pauses only this one function,
-        # without freezing the rest of the app while it waits.
+        # The job is still pending/running. Wait without blocking the server,
+        # then ask PageIndex for the same retrieval ID again.
         await asyncio.sleep(RETRIEVAL_POLL_INTERVAL)
-        waited += RETRIEVAL_POLL_INTERVAL
+        waited_seconds += RETRIEVAL_POLL_INTERVAL
 
-    # Ran out of patience — degrade gracefully instead of hanging forever.
-    logger.warning(f"[PageIndex] retrieval timed out after {RETRIEVAL_MAX_WAIT}s")
+    logger.warning("[PageIndex] retrieval timed out after %ss", RETRIEVAL_MAX_WAIT)
     return ""
