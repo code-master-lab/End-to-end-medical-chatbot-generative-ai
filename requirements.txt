@@ -9,7 +9,8 @@ langchain-text-splitters
 langchain-pinecone
 langchain-groq
 pinecone[asyncio]>=6.0.0
-huggingface-hub
+pymongo>=4.13
+motor
 requests
 pypdf
 pageindex==0.2.8
