@@ -38,7 +38,7 @@ Add these required keys before starting the app:
 ```bash
 PINECONE_API_KEY=your_pinecone_api_key
 GROQ_API_KEY=your_groq_api_key
-HF_TOKEN=your_huggingface_token
+PINECONE_INDEX_NAME=medicalbot-integrated
 PAGEINDEX_API_KEY=your_pageindex_api_key
 ```
 
@@ -197,7 +197,6 @@ MediBot supports three retrieval modes: **fast** uses Pinecone similarity search
   </a>
 
 </div>
-
 
 
 

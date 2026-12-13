@@ -101,30 +101,58 @@ answer = await chains[mode].ainvoke({
 
 So PageIndex finds context; Groq writes the wording of the answer.
 
-## Pinecone flow and the custom embedder
+## Pinecone integrated embedding: the current design
 
-The `HFCustomEmbedder` uses the Hugging Face model
-`sentence-transformers/all-MiniLM-L6-v2`.
+This project originally used Hugging Face's hosted
+`sentence-transformers/all-MiniLM-L6-v2` API to create a 384-dimensional
+vector for every PDF chunk and every question. That route was retired after
+the Hugging Face account returned HTTP 402 (its hosted-inference credits were
+unavailable). A public hosted application must not depend on that external
+credit balance for retrieval.
+
+The current index, `medicalbot-integrated`, uses Pinecone's hosted
+`llama-text-embed-v2` model. Pinecone receives plain text, creates the vector
+internally, and searches with the same model:
 
 ```text
-text --> Hugging Face embedding model --> vector (a list of numbers)
+PDF chunk text --> Pinecone llama-text-embed-v2 --> stored Pinecone vector
+question text  --> Pinecone llama-text-embed-v2 --> matching PDF chunks
 ```
 
-When you initially build a Pinecone index, `embed_documents(texts)` sends each
-text chunk through `embed_query` and stores the resulting vector with the
-chunk in Pinecone. During a live question, LangChain calls the same embedder
-for the question, then Pinecone compares the question vector with stored
-vectors and returns the closest chunks.
+The old `medicalbot` vectors cannot be mixed with this model. Vector length is
+not enough: the former MiniLM vectors and the new Llama vectors use different
+coordinates and meanings. Therefore the PDF chunks are re-uploaded once to a
+new integrated index. The migration script deliberately verifies the new
+index before deleting the old one.
 
-The visible retrieval call in this project is:
+At runtime `src/helper.py` uses Pinecone's integrated-record search:
 
 ```python
-documents = await asyncio.to_thread(retriever.invoke, query)
+response = await asyncio.to_thread(
+    index.search_records,
+    namespace="",
+    query={"inputs": {"text": query}, "top_k": 3},
+    fields=["text"],
+)
 ```
 
-`retriever.invoke` is LangChain's wrapper around the embedding + Pinecone
-similarity-search work. `asyncio.to_thread` simply prevents that blocking
-network request from freezing the FastAPI server.
+Pinecone performs both query embedding and similarity search. `asyncio.to_thread`
+keeps the synchronous network request from blocking the FastAPI event loop.
+
+### One-time migration command
+
+The source PDF remains `Data/The_GALE_ENCYCLOPEDIA_of_MEDICINE_SECOND.pdf`.
+Run this from the project root after checking the Pinecone key in `.env`:
+
+```powershell
+python research/migrate_to_pinecone_integrated.py --delete-old
+```
+
+It creates `medicalbot-integrated`, uses `llama-text-embed-v2`, uploads the
+same 500-character chunks, verifies a caffeine query, then removes the old
+Hugging Face-vector index. Do not run the old Hugging Face notebook cells
+again: they require the paid Hugging Face Inference API and would create
+incompatible vectors.
 
 ## Chunking is not splitting a PDF into smaller PDF files
 
