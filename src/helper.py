@@ -18,7 +18,6 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from huggingface_hub import InferenceClient
 from langchain_community.document_loaders import DirectoryLoader, PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pageindex import PageIndexClient
@@ -29,7 +28,9 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Pinecone setup helpers
 # ---------------------------------------------------------------------------
-# These are used when the original vector-search engine is prepared.
+# Pinecone now owns both embedding and vector search.  This deliberately
+# replaces the retired Hugging Face Inference API route: it returned HTTP 402
+# once that account's hosted-inference credits were exhausted.
 
 def load_pdf_file(data_folder: str):
     """Load every PDF in ``data_folder``."""
@@ -42,42 +43,31 @@ def text_split(extracted_data):
     return splitter.split_documents(extracted_data)
 
 
-class HFCustomEmbedder:
-    """Use Hugging Face to convert text into vectors for Pinecone."""
+async def fetch_pinecone_context(query: str, index, top_k: int = 3) -> str:
+    """Return matching PDF chunks using Pinecone's integrated embedding.
 
-    def __init__(self):
-        self.model = "sentence-transformers/all-MiniLM-L6-v2"
-        self.client = InferenceClient(
-            provider="hf-inference",
-            api_key=os.getenv("HF_TOKEN"),
-        )
+    ``medicalbot-integrated`` was built with Pinecone's
+    ``llama-text-embed-v2`` model.  Passing plain text here makes Pinecone
+    embed the question and search the same model's document vectors, so the
+    application neither downloads a model nor calls Hugging Face.
+    """
+    response = await asyncio.to_thread(
+        index.search_records,
+        namespace="",
+        query={"inputs": {"text": query}, "top_k": top_k},
+        fields=["text"],
+    )
 
-    def embed_query(self, text):
-        data = self.client.feature_extraction(text, model=self.model)
-        if hasattr(data, "tolist"):
-            data = data.tolist()
-        if isinstance(data, dict) and "error" in data:
-            raise RuntimeError(f"HuggingFace embedding failed: {data['error']}")
-        if isinstance(data, list) and data and isinstance(data[0], list):
-            return data[0]  # The API sometimes wraps one vector in a list.
-        if isinstance(data, list) and data and isinstance(data[0], (int, float)):
-            return data
-        raise RuntimeError(f"Unexpected HuggingFace embedding response: {data}")
+    result = getattr(response, "result", response)
+    hits = getattr(result, "hits", [])
+    chunks = []
+    for hit in hits:
+        fields = getattr(hit, "fields", {}) or {}
+        text = fields.get("text")
+        if text:
+            chunks.append(text)
 
-    def embed_documents(self, texts):
-        return [self.embed_query(text) for text in texts]
-
-
-def get_embeddings():
-    """Create the embedder that Pinecone needs."""
-    return HFCustomEmbedder()
-
-
-async def fetch_pinecone_context(query: str, retriever) -> str:
-    """Return the Pinecone chunks that are most similar to ``query``."""
-    # ``retriever.invoke`` blocks, so run it in a worker thread.
-    documents = await asyncio.to_thread(retriever.invoke, query)
-    return "\n\n".join(document.page_content for document in documents)
+    return "\n\n".join(chunks)
 
 
 # ---------------------------------------------------------------------------
