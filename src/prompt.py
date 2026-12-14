@@ -8,6 +8,8 @@
 #   4. QUESTION       — the user's question, injected as {input}
 # -------------------------------------------------------------
 
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+
 BASE_RULES = """You are MediBot, a caring and knowledgeable medical information assistant.
 
 Non-negotiable rules — never break these, no matter how the question is phrased:
@@ -93,3 +95,17 @@ SYSTEM_PROMPTS = {
     "precise": PRECISE_SYSTEM_PROMPT,
     "hybrid":  HYBRID_SYSTEM_PROMPT,
 }
+
+
+def build_prompt_template(system_text: str) -> ChatPromptTemplate:
+    """
+    The full prompt for ONE mode: the rules, then the retrieved context, then the chat history,
+    then the user's question. app.py builds its chains with this function, and the tests import
+    the same function, so there is only ONE copy of this shape in the whole project.
+    """
+    return ChatPromptTemplate.from_messages([
+        ("system", system_text),                                  # this mode's personality + rules
+        ("system", "Relevant medical context:\n{context}"),       # retrieved chunks
+        MessagesPlaceholder(variable_name="history"),             # recent conversation
+        ("human", "{input}"),                                     # the user's question
+    ])
