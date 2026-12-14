@@ -19,7 +19,15 @@
       <h1>MediBot AI</h1>
       <p><span class="dot"></span> Online · RAG Medical Assistant</p>
     </div>
-    <button class="btn-new" onclick="newChat()">＋ <span>New Chat</span></button>
+    <div class="header-actions">
+      <button class="btn-new" id="authBtn" type="button" hidden>👤 <span>Log in</span></button>
+      <button class="btn-new" type="button" onclick="newChat()">＋ <span>New Chat</span></button>
+    </div>
+  </div>
+
+  <div class="guest-note" id="guestNote" hidden>
+    Guest mode: your chats are not saved.
+    <button type="button" class="link-btn" id="guestLogin">Log in</button> to keep them.
   </div>
 
   <div class="chips">
@@ -90,11 +98,64 @@
 
 </div>
 
+
+<!-- ── Login / sign-up dialog ─────────────────────────────────────────── -->
+<div class="modal-backdrop" id="authModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+    <button class="modal-close" id="authClose" type="button" aria-label="Close">✕</button>
+    <h2 id="authTitle">Welcome to MediBot</h2>
+    <div class="tabs">
+      <button type="button" class="tab active" id="tabLogin">Log in</button>
+      <button type="button" class="tab" id="tabSignup">Sign up</button>
+    </div>
+
+    <div id="googleBlock" hidden>
+      <div id="googleButton"></div>
+      <div class="or"><span>or</span></div>
+    </div>
+
+    <form id="authForm" novalidate>
+      <label for="authEmail">Email</label>
+      <input id="authEmail" type="email" autocomplete="email" required>
+      <label for="authPassword">Password</label>
+      <input id="authPassword" type="password" autocomplete="current-password" required>
+      <p class="form-hint" id="authHint" hidden>At least 8 characters.</p>
+      <p class="form-error" id="authError" role="alert"></p>
+      <button class="btn-primary" id="authSubmit" type="submit">Log in</button>
+    </form>
+    <p class="modal-note">Without an account you can still chat as a guest, but your chats are not saved.</p>
+  </div>
+</div>
+
+<!-- ── My chats / account drawer ──────────────────────────────────────── -->
+<div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+<aside class="drawer" id="drawer" aria-label="My chats" hidden>
+  <div class="drawer-head">
+    <strong id="drawerUser"></strong>
+    <button class="modal-close" id="drawerClose" type="button" aria-label="Close">✕</button>
+  </div>
+  <div class="drawer-title">My chats</div>
+  <div class="drawer-list" id="chatList"></div>
+  <div class="drawer-foot">
+    <button type="button" class="btn-secondary" id="logoutBtn">Log out</button>
+    <button type="button" class="btn-danger" id="deleteAccountBtn">Delete account</button>
+  </div>
+</aside>
+
 <script>
   const chat      = document.getElementById('chat');
   const inp       = document.getElementById('inp');
   const sendBtn   = document.getElementById('sendBtn');
   const typingRow = document.getElementById('typingRow');
+
+  // One id per chat. The server uses it to find THIS chat's history.
+  // "New Chat" makes a fresh id, which is what starts a clean memory.
+  function newSessionId() {
+    return (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : 'sess-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+  }
+  let sessionId = newSessionId();
 
   inp.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
@@ -109,13 +170,19 @@
     showTyping();
 
     $.ajax({
-      data: { msg: text, mode: activeMode || 'fast' },
+      data: { msg: text, mode: activeMode || 'fast', session_id: sessionId },
       type: 'POST',
       url: '/get'
     }).done(function(data) {
       hideTyping();
       addMsg('bot', formatReply(data.answer));
       sendBtn.disabled = false;
+      if (currentUser && data.saved === false) {          // the login cookie expired while chatting
+        currentUser = null; renderAccountUI();
+        addMsg('bot', '⚠️ Your login expired, so this chat was not saved. Please log in again.', true);
+      } else if (data.saved && !byId('drawer').hidden) {
+        loadChats();                                       // keep the open chat list up to date
+      }
     }).fail(function() {
       hideTyping();
       addMsg('bot', '⚠️ Could not reach the server. Please try again.', true);
@@ -143,9 +210,10 @@
   function showTyping() { typingRow.classList.add('on'); chat.scrollTop = chat.scrollHeight; }
   function hideTyping() { typingRow.classList.remove('on'); }
 
-  function newChat() {
+  function newChat(greeting) {
     chat.querySelectorAll('.row:not(.typing-row)').forEach(r => r.remove());
-    addMsg('bot', 'Hello again! 👋 Fresh start. How can I help you?');
+    addMsg('bot', typeof greeting === 'string' ? greeting : 'Hello again! 👋 Fresh start. How can I help you?');
+    sessionId = newSessionId();   // fresh memory for the new chat
     selectMode(null);
   }
 
@@ -222,6 +290,244 @@
       activeModeBar.className = 'active-mode';
     }
   }
+
+  /* ── ACCOUNTS: log in, sign up, Google, my chats ──────────────────────
+     The login itself lives in an HttpOnly cookie that the server sets, so this script never sees
+     or stores a password or token. It only asks the server "who am I?" (/auth/me).            */
+
+  const byId = (id) => document.getElementById(id);
+
+  let authEnabled    = false;  // the server says whether login exists (AUTH_ENABLED in .env)
+  let currentUser    = null;   // null = guest
+  let googleClientId = null;
+  let googleReady    = false;
+  let authMode       = 'login';
+
+  async function api(path, options = {}) {
+    const response = await fetch(path, {
+      method: options.method || 'GET',
+      headers: options.body ? { 'Content-Type': 'application/json' } : {},
+      body: options.body ? JSON.stringify(options.body) : undefined,
+      credentials: 'same-origin'
+    });
+    let data = null;
+    try { data = await response.json(); } catch (e) { /* empty reply */ }
+    if (!response.ok) {
+      const detail = data && data.detail;
+      throw new Error(typeof detail === 'string' ? detail : 'Please check what you typed and try again.');
+    }
+    return data;
+  }
+
+  function shortName(user) {
+    const name = user.name || user.email.split('@')[0];
+    return name.length > 14 ? name.slice(0, 13) + '…' : name;
+  }
+
+  function renderAccountUI() {
+    byId('authBtn').hidden = !authEnabled;                      // login OFF: no button, no guest note
+    byId('guestNote').hidden = !authEnabled || !!currentUser;
+    byId('authBtn').querySelector('span').textContent = currentUser ? shortName(currentUser) : 'Log in';
+  }
+
+  /* ── dialog ── */
+  function setAuthMode(mode) {
+    authMode = mode;
+    byId('tabLogin').classList.toggle('active', mode === 'login');
+    byId('tabSignup').classList.toggle('active', mode === 'signup');
+    byId('authSubmit').textContent = mode === 'login' ? 'Log in' : 'Create account';
+    byId('authHint').hidden = mode !== 'signup';
+    byId('authPassword').autocomplete = mode === 'login' ? 'current-password' : 'new-password';
+    byId('authError').textContent = '';
+  }
+
+  function openAuth(mode) {
+    setAuthMode(mode || 'login');
+    byId('authModal').hidden = false;
+    initGoogle();
+    byId('authEmail').focus();
+  }
+
+  function closeAuth() {
+    byId('authModal').hidden = true;
+    byId('authPassword').value = '';
+    byId('authError').textContent = '';
+  }
+
+  function showAuthError(message) { byId('authError').textContent = message; }
+
+  function afterLogin(user) {
+    currentUser = user;
+    closeAuth();
+    renderAccountUI();
+    newChat('Welcome, ' + shortName(user) + '! 👋 Your chats are now saved to your account.');
+  }
+
+  byId('authForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const email = byId('authEmail').value.trim();
+    const password = byId('authPassword').value;
+    if (!email || !password) { showAuthError('Please enter your email and password.'); return; }
+    const submit = byId('authSubmit');
+    submit.disabled = true;
+    try {
+      const data = await api(authMode === 'login' ? '/auth/login' : '/auth/signup',
+                             { method: 'POST', body: { email: email, password: password } });
+      afterLogin(data.user);
+    } catch (error) {
+      showAuthError(error.message);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  byId('tabLogin').addEventListener('click',  () => setAuthMode('login'));
+  byId('tabSignup').addEventListener('click', () => setAuthMode('signup'));
+  byId('authClose').addEventListener('click', closeAuth);
+  byId('authModal').addEventListener('click', (event) => { if (event.target === byId('authModal')) closeAuth(); });
+  byId('guestLogin').addEventListener('click', () => openAuth('login'));
+  byId('authBtn').addEventListener('click', () => { currentUser ? openDrawer() : openAuth('login'); });
+
+  /* ── Google ── */
+  function loadGoogleScript() {
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.async = true;
+    script.onload = initGoogle;
+    document.head.appendChild(script);
+  }
+
+  function initGoogle() {
+    if (googleReady || !googleClientId || !(window.google && google.accounts && google.accounts.id)) return;
+    google.accounts.id.initialize({ client_id: googleClientId, callback: handleGoogle });
+    google.accounts.id.renderButton(byId('googleButton'),
+      { theme: 'outline', size: 'large', width: 300, text: 'continue_with' });
+    byId('googleBlock').hidden = false;
+    googleReady = true;
+  }
+
+  async function handleGoogle(response) {
+    try {
+      const data = await api('/auth/google', { method: 'POST', body: { credential: response.credential } });
+      afterLogin(data.user);
+    } catch (error) {
+      showAuthError(error.message);
+    }
+  }
+
+  /* ── my chats drawer ── */
+  function openDrawer() {
+    byId('drawerUser').textContent = currentUser.email;
+    byId('drawerBackdrop').hidden = false;
+    byId('drawer').hidden = false;
+    loadChats();
+  }
+
+  function closeDrawer() {
+    byId('drawerBackdrop').hidden = true;
+    byId('drawer').hidden = true;
+  }
+
+  async function loadChats() {
+    const list = byId('chatList');
+    list.textContent = 'Loading…';
+    try {
+      const data = await api('/chats');
+      list.textContent = '';
+      if (!data.chats.length) { list.textContent = 'No saved chats yet. Ask a question to start one.'; return; }
+      data.chats.forEach((chatInfo) => list.appendChild(chatRow(chatInfo)));
+    } catch (error) {
+      list.textContent = error.message;
+    }
+  }
+
+  function chatRow(chatInfo) {
+    const row = document.createElement('div');
+    row.className = 'chat-item' + (chatInfo.thread_id === sessionId ? ' current' : '');
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'chat-open';
+    open.textContent = chatInfo.title;          // textContent, never innerHTML: titles are user text
+    open.addEventListener('click', () => openChat(chatInfo.thread_id));
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'chat-del';
+    remove.textContent = '🗑';
+    remove.setAttribute('aria-label', 'Delete this chat');
+    remove.addEventListener('click', () => removeChat(chatInfo.thread_id));
+    row.append(open, remove);
+    return row;
+  }
+
+  async function openChat(threadId) {
+    try {
+      const data = await api('/chats/' + encodeURIComponent(threadId));
+      chat.querySelectorAll('.row:not(.typing-row)').forEach((r) => r.remove());
+      data.messages.forEach((m) => addMsg(m.role === 'user' ? 'user' : 'bot',
+                                          m.role === 'user' ? escHtml(m.content) : formatReply(m.content)));
+      sessionId = threadId;                     // keep chatting in this same saved chat
+      selectMode(null);
+      closeDrawer();
+    } catch (error) {
+      alert(error.message);
+    }
+  }
+
+  async function removeChat(threadId) {
+    if (!confirm('Delete this chat permanently?')) return;
+    try {
+      await api('/chats/' + encodeURIComponent(threadId), { method: 'DELETE' });
+      if (threadId === sessionId) newChat('That chat was deleted. Start a new one whenever you like.');
+      loadChats();
+    } catch (error) {
+      alert(error.message);
+    }
+  }
+
+  byId('drawerClose').addEventListener('click', closeDrawer);
+  byId('drawerBackdrop').addEventListener('click', closeDrawer);
+
+  byId('logoutBtn').addEventListener('click', async () => {
+    try { await api('/auth/logout', { method: 'POST' }); } catch (e) { /* cookie is cleared server-side anyway */ }
+    currentUser = null;
+    closeDrawer();
+    renderAccountUI();
+    newChat('You are logged out. You are now chatting as a guest.');
+  });
+
+  byId('deleteAccountBtn').addEventListener('click', async () => {
+    if (!confirm('Delete your account and ALL your saved chats? This cannot be undone.')) return;
+    let password;
+    if (currentUser.has_password) {
+      password = prompt('Enter your password to confirm:');
+      if (password === null) return;
+    }
+    try {
+      await api('/auth/delete-account', { method: 'POST', body: { confirm: 'DELETE', password: password } });
+      currentUser = null;
+      closeDrawer();
+      renderAccountUI();
+      newChat('Your account and all your chats were deleted.');
+    } catch (error) {
+      alert(error.message);
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') { closeAuth(); closeDrawer(); }
+  });
+
+  /* ── start-up: who is logged in? ── */
+  (async function loadAccount() {
+    try {
+      const [config, me] = await Promise.all([api('/auth/config'), api('/auth/me')]);
+      authEnabled = config.auth_enabled !== false;
+      googleClientId = config.google_client_id;
+      currentUser = me.user;
+      if (googleClientId) loadGoogleScript();
+    } catch (error) { /* server not reachable: simply stay a guest */ }
+    renderAccountUI();
+  })();
 </script>
 </body>
 </html>
