@@ -27,9 +27,7 @@ from src.helper import fetch_pinecone_context, fetch_pageindex_context
 from src.prompt import SYSTEM_PROMPTS
 from src.memory_store import InMemoryConversationStore, MongoConversationStore, ThreadAccessError
 from src.router import route_query, build_classifier_chain
-from src.user_store import InMemoryUserStore, MongoUserStore
-from src.auth import AuthSettings
-from src.auth_routes import AuthService
+# (the login files — user_store, auth, auth_routes — are imported further down, ONLY if AUTH_ENABLED=true)
 
 
 # ── LOGGING SETUP ─────────────────────────────────────────────────────────────
@@ -85,41 +83,61 @@ TEMPERATURE = 0.3
 llm = ChatGroq(api_key=GROQ_API_KEY, model=MODEL_NAME, temperature=TEMPERATURE)
 
 
-# ── STORES: chats and users ───────────────────────────────────────────────────
-# THREE stores, each with one job:
-#   store        chats of LOGGED-IN users.  MongoDB if MONGODB_URI is set, else RAM.
-#   guest_store  chats of GUESTS. Always RAM (never the database) and bounded, so a guest
-#                chat is forgotten on restart and nothing about guests is kept long-term.
-#   user_store   the accounts (email, password hash, Google id). MongoDB, else RAM.
+# ── THE LOGIN SWITCH ──────────────────────────────────────────────────────────
+# AUTH_ENABLED=false (default): NO login at all. Everyone is an anonymous visitor and every chat is
+#                               saved in the main store (MongoDB if MONGODB_URI is set, else RAM).
+# AUTH_ENABLED=true           : login, Google, "My chats", Delete Account. Guests chat in RAM only;
+#                               only logged-in members get saved history.
+AUTH_ENABLED = os.getenv("AUTH_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
+
+# ── STORES: chats (and accounts, when login is on) ────────────────────────────
+#   store        the main chat store. MongoDB if MONGODB_URI is set, else RAM.
+#                Login OFF: all chats. Login ON: chats of logged-in members.
+#   guest_store  chats of GUESTS when login is ON. Always RAM (never the database) and bounded.
+#   user_store   the accounts (email, password hash, Google id). Only exists when login is ON.
 # These if/else blocks are the ONLY places that decide where data lives.
 
 MONGODB_URI          = os.getenv("MONGODB_URI")
 MONGODB_DB_NAME      = os.getenv("MONGODB_DB_NAME", "medibot")
 MONGODB_COLLECTION   = os.getenv("MONGODB_COLLECTION", "threads")          # tests use another one, real chats stay safe
-MONGODB_USERS        = os.getenv("MONGODB_USERS_COLLECTION", "users")
+MONGODB_USERS        = os.getenv("MONGODB_USERS_COLLECTION", "users")   # only used when login is ON
 MAX_HISTORY_MESSAGES = 20          # the model sees the last 20 messages = last 10 question/answer pairs
 GUEST_MAX_CHATS      = 1000        # guest chats kept in RAM; the least recently used is dropped first
 
 if MONGODB_URI:
     store = MongoConversationStore(MONGODB_URI, MONGODB_DB_NAME, MONGODB_COLLECTION)
-    user_store = MongoUserStore(MONGODB_URI, MONGODB_DB_NAME, MONGODB_USERS)
-    logger.info("Chats and accounts: MongoDB (db=%s, collections=%s / %s).",
-                MONGODB_DB_NAME, MONGODB_COLLECTION, MONGODB_USERS)
+    logger.info("Chats: MongoDB (db=%s, collection=%s).", MONGODB_DB_NAME, MONGODB_COLLECTION)
 else:
     store = InMemoryConversationStore()
-    user_store = InMemoryUserStore()
-    logger.warning("MONGODB_URI not set — chats AND ACCOUNTS live in RAM and are lost on restart.")
+    logger.warning("MONGODB_URI not set — chats live in RAM and are lost on restart.")
 
 guest_store = InMemoryConversationStore(max_threads=GUEST_MAX_CHATS)
 
 
-# ── AUTHENTICATION ────────────────────────────────────────────────────────────
-# Fails at startup (with the exact fix) if JWT_SECRET is missing.
+# ── AUTHENTICATION (only built when AUTH_ENABLED=true) ────────────────────────
+# With the switch OFF none of the login code is even loaded, so you do not need the login libraries.
 
-auth_settings = AuthSettings.from_env()
-auth_service = AuthService(auth_settings, user_store, store)
-logger.info("Authentication ready (Google sign-in: %s, secure cookie: %s).",
-            "on" if auth_settings.google_client_id else "off", auth_settings.cookie_secure)
+user_store = None
+auth_service = None
+
+if AUTH_ENABLED:
+    from src.user_store import InMemoryUserStore, MongoUserStore
+    from src.auth import AuthSettings
+    from src.auth_routes import AuthService
+
+    if MONGODB_URI:
+        user_store = MongoUserStore(MONGODB_URI, MONGODB_DB_NAME, MONGODB_USERS)
+    else:
+        user_store = InMemoryUserStore()
+        logger.warning("MONGODB_URI not set — ACCOUNTS live in RAM and are lost on restart.")
+    auth_settings = AuthSettings.from_env()        # stops here (with the exact fix) if JWT_SECRET is missing
+    auth_service = AuthService(auth_settings, user_store, store)
+    logger.info("Authentication is ON (Google sign-in: %s, secure cookie: %s).",
+                "on" if auth_settings.google_client_id else "off", auth_settings.cookie_secure)
+else:
+    logger.info("Authentication is OFF (set AUTH_ENABLED=true in .env to turn it on). "
+                "Everyone chats anonymously and every chat is saved under its chat id.")
 
 
 # ── QUERY ROUTER ──────────────────────────────────────────────────────────────
@@ -154,9 +172,10 @@ async def rag_pipeline(query: str, mode: str = "fast", thread_id: str = "", user
     (unless HISTORY) -> mode's chain writes the answer -> save the exchange.
 
     thread_id : this chat's id. Empty = answer with NO memory at all.
-    user_id   : who is logged in. None = a guest.
-                Logged-in chats go to `store` (saved, owned by the user).
-                Guest chats go to `guest_store` (RAM only, never the database).
+    user_id   : who is logged in. None = a guest (or anyone, when login is OFF).
+                Login OFF : every chat goes to `store`.
+                Login ON  : logged-in chats go to `store` (saved, owned by the user);
+                            guest chats go to `guest_store` (RAM only, never the database).
     """
     if not query or not query.strip():
         return "Please enter a valid medical question."
@@ -166,7 +185,7 @@ async def rag_pipeline(query: str, mode: str = "fast", thread_id: str = "", user
         mode = "fast"
 
     use_memory = bool(thread_id)
-    chat_store = store if user_id else guest_store
+    chat_store = store if (user_id or not AUTH_ENABLED) else guest_store
     if not use_memory:
         logger.warning("No session_id received — answering without memory.")
 
@@ -239,17 +258,30 @@ async def lifespan(app: FastAPI):
     # Runs once at startup: connects to MongoDB (if used) so a wrong password
     # shows up in the terminal right away, not on the first chat message.
     for name, backend in (("chat store", store), ("user store", user_store)):
+        if backend is None:            # no user store when login is OFF
+            continue
         try:
             await backend.setup()
         except Exception as error:
             logger.error("%s setup FAILED: %s — check MONGODB_URI / Atlas access.", name, error)
     yield
     await store.close()          # shutdown: disconnect cleanly
-    await user_store.close()
+    if user_store is not None:
+        await user_store.close()
 
 
 app = FastAPI(title="MediBot AI", lifespan=lifespan)
-app.include_router(auth_service.router)               # /auth/... and /chats...
+if AUTH_ENABLED:
+    app.include_router(auth_service.router)           # /auth/... and /chats...
+else:
+    # Login is OFF: only tell the page so, so it hides the login button.
+    @app.get("/auth/config", include_in_schema=False)
+    def auth_config_off():
+        return {"auth_enabled": False, "google_client_id": None}
+
+    @app.get("/auth/me", include_in_schema=False)
+    def auth_me_off():
+        return {"user": None}
 app.mount("/static", StaticFiles(directory="frontend_part"), name="static")
 templates = Jinja2Templates(directory="frontend_part")
 
@@ -281,11 +313,12 @@ async def get_bot_response(
 ):
     query = msg.strip()
     thread_id = session_id.strip()
-    user = await auth_service.get_current_user(request)
+    user = await auth_service.get_current_user(request) if auth_service else None
     user_id = user["user_id"] if user else None
     logger.info("Chat request received: %s... | mode=%s", query[:80], mode)
     answer = await rag_pipeline(query, mode=mode, thread_id=thread_id, user_id=user_id)
-    return JSONResponse(content={"answer": answer, "saved": bool(user_id and thread_id)})
+    saved = bool(thread_id) and (bool(user_id) or not AUTH_ENABLED)     # was this chat put in the main store?
+    return JSONResponse(content={"answer": answer, "saved": saved})
 
 
 # ── ENTRY POINT ───────────────────────────────────────────────────────────────
