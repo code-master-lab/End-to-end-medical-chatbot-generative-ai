@@ -16,6 +16,11 @@
 #   - the "too many attempts" limiter (with a fake clock)
 #   - a missing or short JWT_SECRET stops the app from starting
 #
+# GUESTS AND MEMBERS INSIDE THE PIPELINE
+#   - guest chats stay in RAM only and never reach the main (database) store
+#   - member chats are saved in the main store with the user as owner
+#   - a member cannot read or write another member's chat, even knowing its id
+#
 # THE WEB API (tested like a browser does, with cookies)
 #   Accounts   signup, duplicate email (any letter case), weak password, bad email
 #   Cookie     HttpOnly + SameSite=Lax; the page can never read it; a tampered cookie = guest
@@ -33,6 +38,10 @@
 #   Auth bugs are silent: everything "works" until someone else reads your data.
 #   Every check here is one way that could happen.
 #
+# IF THE LOGIN FILES ARE NOT IN YOUR PROJECT YET (src/auth.py, src/auth_routes.py, src/user_store.py)
+#   this file prints SKIPPED and stops with exit code 3 (run_all.py shows SKIP, not FAIL).
+#   That is fine while login is OFF.
+#
 # HOW TO RUN (from the project ROOT folder):
 #   pip install httpx
 #   python tests/test_09_auth.py
@@ -44,13 +53,25 @@ import os
 import sys
 import time
 
-from _helpers import Suite, expect, import_app_with_fakes, reset_stats
+from _helpers import PROJECT_ROOT, Suite, expect, import_app_with_fakes, reset_stats
 
 try:
     from fastapi.testclient import TestClient
 except Exception:
     print("Please run:  pip install httpx")
     sys.exit(1)
+
+# ── skip politely if the login files or libraries are not installed yet ──
+_missing = [p for p in ("src/auth.py", "src/auth_routes.py", "src/user_store.py") if not (PROJECT_ROOT / p).exists()]
+for _lib in ("argon2", "jwt", "google.oauth2.id_token"):
+    try:
+        __import__(_lib)
+    except ImportError:
+        _missing.append(f"library {_lib} (run: pip install -r requirements.txt)")
+if _missing:
+    print("SKIPPED test_09: the login part is not installed yet. Missing: " + ", ".join(_missing))
+    print("This is fine while login is OFF. Add the login files and libraries, then run this test again.")
+    sys.exit(3)
 
 import jwt
 
@@ -450,10 +471,35 @@ def config_exposes_the_google_client_id():
     expect(client().get("/auth/config").json()["google_client_id"] == "fake-client-id.apps.googleusercontent.com", "wrong id")
 
 
+async def guests_stay_in_ram_members_go_to_the_main_store():
+    """Guest chats never reach the main store; member chats do, with the user as owner"""
+    reset_stats()
+    await A.rag_pipeline("guest question", mode="fast", thread_id="g-1")
+    await A.rag_pipeline("member question", mode="fast", thread_id="u-1", user_id="user-A")
+    expect(await A.store.get_history("g-1") == [] and await A.store.get_history("g-1", user_id="user-A") == [],
+           "a guest chat leaked into the main (database) store")
+    expect(len(await A.guest_store.get_history("g-1")) == 2, "the guest chat was not kept in guest RAM")
+    expect(len(await A.store.get_history("u-1", user_id="user-A")) == 2, "the member chat was not saved")
+    expect(await A.guest_store.get_history("u-1") == [], "a member chat leaked into guest RAM")
+
+
+async def members_cannot_use_each_others_chats():
+    """Member B cannot read or write member A's chat, even knowing its id"""
+    reset_stats()
+    await A.rag_pipeline("A's private question", mode="fast", thread_id="shared-id", user_id="user-A")
+    answer = await A.rag_pipeline("B tries A's chat", mode="fast", thread_id="shared-id", user_id="user-B")
+    expect("history=0" in answer, f"B saw A's history: {answer}")
+    stored = await A.store.get_history("shared-id", user_id="user-A")
+    expect(len(stored) == 2 and "B tries" not in " ".join(m["content"] for m in stored), "B wrote into A's chat")
+
+
 async def run_unit_tests():
     suite.section("Building blocks (passwords, tokens, rules, limiter)")
     for test in (passwords_are_hashed_not_stored, password_checking_is_correct, tokens_roundtrip,
                  bad_tokens_are_rejected, input_rules, limiter_blocks_and_recovers, short_secret_stops_startup):
+        await suite.run(test)
+    suite.section("Guests and members inside the pipeline")
+    for test in (guests_stay_in_ram_members_go_to_the_main_store, members_cannot_use_each_others_chats):
         await suite.run(test)
 
 

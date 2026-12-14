@@ -41,10 +41,9 @@ bootstrap()
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_groq import ChatGroq
 
-from src.prompt import SYSTEM_PROMPTS
+from src.prompt import SYSTEM_PROMPTS, build_prompt_template
 from src.router import build_classifier_chain, classify_intent
 
 MODEL_NAME = "openai/gpt-oss-120b"       # keep identical to MODEL_NAME in app.py
@@ -53,14 +52,8 @@ LLM = None                                 # created in main(), after the key ch
 
 
 def make_chain(mode="fast"):
-    """The same chain shape app.py builds: system rules + context + history + question."""
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", SYSTEM_PROMPTS[mode]),
-        ("system", "Relevant medical context:\n{context}"),
-        MessagesPlaceholder(variable_name="history"),
-        ("human", "{input}"),
-    ])
-    return prompt | LLM | StrOutputParser()
+    """The same chain app.py builds. The prompt comes from src/prompt.py (not copied here)."""
+    return build_prompt_template(SYSTEM_PROMPTS[mode]) | LLM | StrOutputParser()
 
 
 # ── A. connection ───────────────────────────────────────────────────────

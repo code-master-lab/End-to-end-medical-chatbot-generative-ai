@@ -21,7 +21,10 @@
 #   python tests/run_all.py --live             free + live
 #   python tests/run_all.py --live --pageindex also test PageIndex (slow)
 #
-# Exit code is 0 only when everything that ran has passed.
+# A file can also say SKIP (exit code 3): for example test_09 when the login files are not installed yet.
+# SKIP is not a failure.
+#
+# Exit code is 0 only when nothing failed.
 # ════════════════════════════════════════════════════════════════════════
 
 import subprocess
@@ -49,10 +52,11 @@ def main() -> int:
 
     print("\n" + "=" * 72 + "\nSUMMARY\n" + "=" * 72)
     for name, code, seconds in results:
-        print(f"  {'PASS' if code == 0 else 'FAIL'}  {name:34s} {seconds:6.1f}s")
+        label = "PASS" if code == 0 else "SKIP" if code == 3 else "FAIL"
+        print(f"  {label}  {name:34s} {seconds:6.1f}s")
     if not include_live:
         print("\n  (live tests skipped: add --live to also test Groq, Pinecone and the full conversation)")
-    failed = [name for name, code, _ in results if code != 0]
+    failed = [name for name, code, _ in results if code not in (0, 3)]
     print("\n" + ("ALL GOOD" if not failed else f"{len(failed)} file(s) failed: {', '.join(failed)}") + "\n")
     return 1 if failed else 0
 

@@ -14,6 +14,9 @@
 #   chat grows, the window "slides" forward: the oldest message drops out of the
 #   model's view, the newest comes in. This keeps answers fast and cheap.
 #
+# LOGIN: this test runs with the login switch OFF (the simple mode), so it works even if the
+#   login files are not in your project yet. (Guests vs members is tested in test_09.)
+#
 # HOW THIS TEST WORKS
 #   It imports your REAL app.py and calls the REAL rag_pipeline(), but the three
 #   outside services are fakes that COUNT what happens (see tests/_helpers.py).
@@ -34,8 +37,6 @@
 #   9. If the database is down, the chat still answers (just without memory).
 #  10. Hybrid mode searches BOTH engines; precise mode searches only PageIndex.
 #  11. Empty or blank messages cost nothing: no model call, nothing saved.
-#  12. GUEST chats stay in RAM only; LOGGED-IN chats go to the main store, owned by the user.
-#  13. A logged-in user cannot read or write another user's chat.
 #
 # HOW TO RUN (from the project ROOT folder):
 #   python tests/test_06_sliding_window.py
@@ -46,7 +47,7 @@ import sys
 
 from _helpers import STATS, Suite, expect, import_app_with_fakes, reset_stats
 
-A = import_app_with_fakes()            # your real app.py + fake outside services + RAM store
+A = import_app_with_fakes(auth=False)  # your real app.py (login OFF) + fake outside services + RAM store
 WINDOW = A.MAX_HISTORY_MESSAGES        # 20
 suite = Suite(f"TEST 06 — SLIDING WINDOW (window = {WINDOW} messages)")
 
@@ -63,7 +64,7 @@ async def window_caps_what_the_model_sees():
     expected = [min(2 * (k - 1), WINDOW) for k in range(1, 16)]
     suite.info(f"messages the model received per question: {STATS['answer_history_lens']}")
     expect(STATS["answer_history_lens"] == expected, f"expected {expected}")
-    expect(len(await A.guest_store.get_history("win")) == 30, "the store should keep all 30 messages")
+    expect(len(await A.store.get_history("win")) == 30, "the store should keep all 30 messages")
 
 
 async def oldest_messages_are_the_ones_dropped():
@@ -128,11 +129,11 @@ async def new_chat_starts_empty():
 async def no_session_means_no_memory():
     """No session id = nothing is read, nothing is saved"""
     reset_stats()
-    before = dict(A.guest_store._data)
+    before = dict(A.store._data)
     await A.rag_pipeline("first", mode="fast", thread_id="")
     await A.rag_pipeline("second", mode="fast", thread_id="")
     expect(STATS["answer_history_lens"] == [0, 0], "memory was used without a session id")
-    expect(dict(A.guest_store._data) == before, "something was saved without a session id")
+    expect(dict(A.store._data) == before, "something was saved without a session id")
 
 
 async def chat_survives_a_database_outage():
@@ -140,12 +141,12 @@ async def chat_survives_a_database_outage():
     reset_stats()
     async def broken(*args, **kwargs):
         raise RuntimeError("database down")
-    original = (A.guest_store.get_history, A.guest_store.append)
-    A.guest_store.get_history, A.guest_store.append = broken, broken
+    original = (A.store.get_history, A.store.append)
+    A.store.get_history, A.store.append = broken, broken
     try:
         answer = await ask("What is caffeine?", "outage")
     finally:
-        A.guest_store.get_history, A.guest_store.append = original
+        A.store.get_history, A.store.append = original
     expect("FAKE-ANSWER" in answer, f"the chat failed instead of answering: {answer!r}")
 
 
@@ -166,29 +167,7 @@ async def blank_messages_cost_nothing():
         answer = await ask(blank, "blank")
         expect("valid medical question" in answer, f"unexpected reply: {answer!r}")
     expect(STATS["answer_calls"] == 0, "the model was called for an empty message")
-    expect(await A.guest_store.get_history("blank") == [], "an empty message was saved")
-
-
-async def guests_stay_in_ram_users_go_to_the_main_store():
-    """Guest chats never reach the main store; logged-in chats do, with the user as owner"""
-    reset_stats()
-    await A.rag_pipeline("guest question", mode="fast", thread_id="g-1")
-    await A.rag_pipeline("member question", mode="fast", thread_id="u-1", user_id="user-A")
-    expect(await A.store.get_history("g-1") == [] and await A.store.get_history("g-1", user_id="user-A") == [],
-           "a guest chat leaked into the main (database) store")
-    expect(len(await A.guest_store.get_history("g-1")) == 2, "the guest chat was not kept in guest RAM")
-    expect(len(await A.store.get_history("u-1", user_id="user-A")) == 2, "the member chat was not saved")
-    expect(await A.guest_store.get_history("u-1") == [], "a member chat leaked into guest RAM")
-
-
-async def users_cannot_use_each_others_chats():
-    """User B cannot read or write user A's chat, even knowing its id"""
-    reset_stats()
-    await A.rag_pipeline("A's private question", mode="fast", thread_id="shared-id", user_id="user-A")
-    answer = await A.rag_pipeline("B tries A's chat", mode="fast", thread_id="shared-id", user_id="user-B")
-    expect("history=0" in answer, f"B saw A's history: {answer}")
-    stored = await A.store.get_history("shared-id", user_id="user-A")
-    expect(len(stored) == 2 and "B tries" not in " ".join(m["content"] for m in stored), "B wrote into A's chat")
+    expect(await A.store.get_history("blank") == [], "an empty message was saved")
 
 
 async def main() -> int:
@@ -208,9 +187,6 @@ async def main() -> int:
         await suite.run(test)
     suite.section("Modes")
     await suite.run(modes_use_the_right_engines)
-    suite.section("Guests and logged-in users")
-    for test in (guests_stay_in_ram_users_go_to_the_main_store, users_cannot_use_each_others_chats):
-        await suite.run(test)
     return suite.finish()
 
 

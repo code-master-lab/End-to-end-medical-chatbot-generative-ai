@@ -34,22 +34,10 @@ from _helpers import Suite, bootstrap, expect
 
 bootstrap()
 
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-
-from src.prompt import SYSTEM_PROMPTS
+from src.prompt import SYSTEM_PROMPTS, build_prompt_template
 from src.router import build_classifier_chain, is_followup_query, route_query
 
 suite = Suite("TEST 04 — PROMPTS AND ROUTER")
-
-
-def build_prompt(system_text):
-    """Same shape app.py builds for each mode."""
-    return ChatPromptTemplate.from_messages([
-        ("system", system_text),
-        ("system", "Relevant medical context:\n{context}"),
-        MessagesPlaceholder(variable_name="history"),
-        ("human", "{input}"),
-    ])
 
 
 # ── prompts ─────────────────────────────────────────────────────────────
@@ -61,7 +49,7 @@ def three_modes_exist():
 def every_prompt_fills_correctly():
     """Every prompt fills with {context}, {input} and history (no typos, no stray braces)"""
     for mode, text in SYSTEM_PROMPTS.items():
-        prompt = build_prompt(text)
+        prompt = build_prompt_template(text)          # the same function app.py uses
         expect(set(prompt.input_variables) == {"context", "input", "history"},
                f"{mode}: variables are {prompt.input_variables}")
         messages = prompt.format_messages(context="SOME-CONTEXT", input="Q?", history=[])

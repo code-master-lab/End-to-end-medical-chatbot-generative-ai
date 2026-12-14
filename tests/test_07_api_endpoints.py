@@ -8,6 +8,8 @@
 #   real FastAPI app (in memory, no server needed). Fake services stand in for
 #   Groq / Pinecone / PageIndex, so it is free and gives the same result always.
 #
+# LOGIN: runs with the login switch OFF (the simple mode), so it works without any login files.
+#
 # WHY THIS FILE MATTERS FOR AUTHENTICATION
 #   When we add login, the URLs will change (for example /get will need a token).
 #   Run this file BEFORE and AFTER adding login: every FAIL shows you exactly
@@ -18,7 +20,7 @@
 #   - GET /health      returns {"status": "ok"} (Render uses this)
 #   - GET /favicon.ico redirects to the real icon
 #   - GET /static/...  CSS and favicon files are served
-#   - POST /get        answers with JSON {"answer": "...", "saved": false}  (saved = true only when logged in)
+#   - POST /get        answers with JSON {"answer": "...", "saved": true}  (login OFF: every chat with a chat id is saved)
 #   - POST /get        blank message -> friendly message; unknown mode -> fast
 #   - POST /get        very long text, emoji and Hindi text are accepted
 #   - memory through HTTP: same session_id = remembers, different = does not
@@ -41,7 +43,7 @@ except Exception:                                    # httpx not installed
     print("Please run:  pip install httpx")
     sys.exit(1)
 
-A = import_app_with_fakes()
+A = import_app_with_fakes(auth=False)           # login OFF: the simple mode
 suite = Suite("TEST 07 — WEB API")
 CLIENT = None
 
@@ -83,12 +85,12 @@ def static_files_are_served():
 
 # ── the chat endpoint ───────────────────────────────────────────────────
 def chat_endpoint_returns_json_answer():
-    """POST /get answers with JSON {'answer': '...', 'saved': false} for a guest"""
+    """POST /get answers with JSON {'answer': '...', 'saved': true}"""
     response = post("What is caffeine?")
     expect(response.status_code == 200, f"status {response.status_code}")
     body = response.json()
     expect(set(body) == {"answer", "saved"} and isinstance(body["answer"], str) and body["answer"], f"body: {body}")
-    expect(body["saved"] is False, "a guest chat must report saved=False")
+    expect(body["saved"] is True, "with login OFF a chat that has a chat id must report saved=True")
 
 
 def blank_message_gets_a_friendly_reply():
