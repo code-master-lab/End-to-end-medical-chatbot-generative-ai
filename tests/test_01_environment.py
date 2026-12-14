@@ -33,12 +33,13 @@ import json
 import os
 import sys
 
-from _helpers import PROJECT_ROOT, Suite, bootstrap, expect
+from _helpers import PROJECT_ROOT, Suite, SkipTest, bootstrap, expect
 
 bootstrap()
 suite = Suite("TEST 01 — ENVIRONMENT CHECK")
 
 REQUIRED_KEYS = ["PINECONE_API_KEY", "GROQ_API_KEY", "PAGEINDEX_API_KEY"]
+AUTH_ON = os.getenv("AUTH_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")   # the login switch
 
 
 # ── 1. .env ─────────────────────────────────────────────────────────────
@@ -69,6 +70,8 @@ def mongodb_uri_is_valid_if_set():
 
 def login_settings_are_valid():
     """JWT_SECRET is set and long enough (32+ characters) to sign logins safely"""
+    if not AUTH_ON:
+        raise SkipTest("login is OFF (AUTH_ENABLED is not true), so no JWT_SECRET is needed yet")
     secret = os.getenv("JWT_SECRET", "")
     expect(len(secret) >= 32, 'JWT_SECRET missing or too short. Create one: python -c "import secrets; print(secrets.token_urlsafe(48))"')
     if not os.getenv("GOOGLE_CLIENT_ID"):
@@ -89,8 +92,9 @@ def old_variable_names_are_gone():
 def packages_can_be_imported():
     """Every library the app needs can be imported"""
     needed = ["fastapi", "uvicorn", "multipart", "dotenv", "langchain_core", "langchain_groq",
-              "langchain_community", "langchain_text_splitters", "pinecone", "pageindex", "pymongo",
-              "argon2", "jwt", "google.oauth2.id_token"]
+              "langchain_community", "langchain_text_splitters", "pinecone", "pageindex", "pymongo"]
+    if AUTH_ON:                                    # the login libraries are only needed when login is ON
+        needed += ["argon2", "jwt", "google.oauth2.id_token"]
     broken = []
     for name in needed:
         try:
@@ -112,10 +116,11 @@ def project_files_exist():
     must_exist = [
         "app.py", "requirements.txt", ".env",
         "src/__init__.py", "src/helper.py", "src/prompt.py", "src/router.py", "src/memory_store.py",
-        "src/user_store.py", "src/auth.py", "src/auth_routes.py",
         "frontend_part/chat.html", "frontend_part/style.css", "frontend_part/favicon.svg",
         "Data2/medical_doc_id.json",
     ]
+    if AUTH_ON:
+        must_exist += ["src/user_store.py", "src/auth.py", "src/auth_routes.py"]
     missing = [p for p in must_exist if not (PROJECT_ROOT / p).exists()]
     expect(not missing, "missing: " + ", ".join(missing))
 
@@ -152,7 +157,8 @@ def chat_html_sends_session_id():
 def requirements_has_the_new_libraries():
     """requirements.txt lists pymongo, argon2-cffi, PyJWT and google-auth"""
     text = _read("requirements.txt").lower()
-    missing = [n for n in ("pymongo", "argon2-cffi", "pyjwt", "google-auth") if n not in text]
+    wanted = ("pymongo", "argon2-cffi", "pyjwt", "google-auth") if AUTH_ON else ("pymongo",)
+    missing = [n for n in wanted if n not in text]
     expect(not missing, "add to requirements.txt: " + ", ".join(missing))
 
 
@@ -166,6 +172,7 @@ def gitignore_protects_env():
 
 
 async def main() -> int:
+    suite.info(f"Login switch: AUTH_ENABLED is {'ON' if AUTH_ON else 'OFF'} (login checks run only when it is ON)")
     suite.section("1. .env file (values are never printed)")
     for key in REQUIRED_KEYS + ["JWT_SECRET", "MONGODB_URI", "GOOGLE_CLIENT_ID"]:
         suite.info(f"{key}: {'set' if os.getenv(key) else 'MISSING / empty'}")

@@ -9,7 +9,8 @@
 #
 # TWO GROUPS
 #   FREE group   (default)  01 environment, 04 prompts+router, 05 storage,
-#                           06 sliding window, 07 web API, 09 authentication.
+#                           06 sliding window, 07 web API, 09 authentication (switch ON),
+#                           10 the app with the login switch OFF.
 #                           No AI/search cost. (05 also talks to MongoDB if
 #                           MONGODB_URI is set; that is free.)
 #   LIVE group   (--live)   02 model, 03 retrieval, 08 live conversation.
@@ -32,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 
 FREE = ["test_01_environment.py", "test_04_prompts_and_router.py", "test_05_memory_store.py",
-        "test_06_sliding_window.py", "test_07_api_endpoints.py", "test_09_auth.py"]
+        "test_06_sliding_window.py", "test_07_api_endpoints.py", "test_09_auth.py", "test_10_auth_off.py"]
 LIVE = ["test_02_model_groq.py", "test_03_retrieval_engines.py", "test_08_live_conversation.py"]
 
 

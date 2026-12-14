@@ -227,14 +227,19 @@ def _build_fakes():
     return FakeGroq, FakePinecone, FakePageIndex
 
 
-def import_app_with_fakes():
-    """Import YOUR real app.py, but with fake Groq / Pinecone / PageIndex and the RAM store."""
+def import_app_with_fakes(auth: bool = True):
+    """
+    Import YOUR real app.py, but with fake Groq / Pinecone / PageIndex and the RAM stores.
+    auth=True  -> the login switch is ON  (AUTH_ENABLED=true, with a test JWT_SECRET)
+    auth=False -> the login switch is OFF (AUTH_ENABLED=false, and NO JWT_SECRET at all)
+    """
     # Fake keys are set FIRST, so .env can never override them (your real keys stay unused).
     os.environ.update(PINECONE_API_KEY="fake", GROQ_API_KEY="fake", PAGEINDEX_API_KEY="fake")
     os.environ["MONGODB_URI"] = ""      # empty on purpose -> app.py falls back to the RAM stores
-    os.environ["JWT_SECRET"] = "test-secret-" + "x" * 40          # login signing key for the tests only
+    os.environ["AUTH_ENABLED"] = "true" if auth else "false"
+    os.environ["JWT_SECRET"] = ("test-secret-" + "x" * 40) if auth else ""     # login signing key (tests only)
     os.environ["COOKIE_SECURE"] = "false"                         # tests talk plain http, so the cookie must not be Secure-only
-    os.environ["GOOGLE_CLIENT_ID"] = "fake-client-id.apps.googleusercontent.com"
+    os.environ["GOOGLE_CLIENT_ID"] = "fake-client-id.apps.googleusercontent.com" if auth else ""
     os.environ["TRUST_PROXY"] = "false"
     import langchain_groq, pageindex, pinecone
     FakeGroq, FakePinecone, FakePageIndex = _build_fakes()
