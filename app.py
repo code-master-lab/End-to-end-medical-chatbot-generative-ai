@@ -16,7 +16,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_groq import ChatGroq
 from pageindex import PageIndexClient
 from pinecone import Pinecone
@@ -24,7 +23,7 @@ import uvicorn
 
 # Local
 from src.helper import fetch_pinecone_context, fetch_pageindex_context
-from src.prompt import SYSTEM_PROMPTS
+from src.prompt import SYSTEM_PROMPTS, build_prompt_template
 from src.memory_store import InMemoryConversationStore, MongoConversationStore, ThreadAccessError
 from src.router import route_query, build_classifier_chain
 # (the login files — user_store, auth, auth_routes — are imported further down, ONLY if AUTH_ENABLED=true)
@@ -152,13 +151,7 @@ parser = StrOutputParser()
 
 chains = {}
 for mode_name, mode_system_prompt in SYSTEM_PROMPTS.items():
-    mode_prompt = ChatPromptTemplate.from_messages([
-        ("system", mode_system_prompt),                           # this mode's personality + rules
-        ("system", "Relevant medical context:\n{context}"),       # retrieved chunks
-        MessagesPlaceholder(variable_name="history"),             # recent conversation
-        ("human", "{input}"),                                     # the user's question
-    ])
-    chains[mode_name] = mode_prompt | llm | parser
+    chains[mode_name] = build_prompt_template(mode_system_prompt) | llm | parser    # build_prompt_template: src/prompt.py
 
 logger.info("LLM chains ready for modes: %s. Model: %s, temperature: %s",
             list(chains.keys()), MODEL_NAME, TEMPERATURE)
